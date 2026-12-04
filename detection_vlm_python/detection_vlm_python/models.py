@@ -38,6 +38,8 @@ import numpy as np
 import torch
 import ultralytics.utils.ops
 from spark_config import Config, register_config
+from torch.nn import functional as F
+from ultralytics.engine.model import Model
 
 from detection_vlm_python import BoundingBox, ReasoningOutput
 from detection_vlm_python.openai_client import OpenAIClient, OpenAIClientConfig
@@ -155,7 +157,13 @@ class YOLOEDetection:
         :param prompt: Text prompt specifying what to detect (not used in YOLOE).
         :return: List of BoundingBox instances representing detected objects.
         """
-        results = self.model.predict(
+        # This path uses a fixed vocabulary and has no visual prompts. The
+        # generic Ultralytics entry point retains its predictor across images.
+        predict = self.model.predict
+        if self.config.reuse_predictor:
+            predict = self._predict_with_cached_backend
+
+        results = predict(
             image,
             device="cuda" if self.config.cuda else "cpu",
             conf=confidence_threshold
@@ -165,32 +173,68 @@ class YOLOEDetection:
             verbose=self.config.verbose,
         )
 
-        bboxes = []
-        if len(results[0].boxes.xyxy) == 0:
-            return bboxes
-        masks = (
-            ultralytics.utils.ops.scale_image(
-                results[0].masks.data.permute(1, 2, 0).cpu().numpy(), image.shape
-            ).transpose(2, 0, 1)
-            > 0.5
-        )
-        for box, label, conf, mask in zip(
-            results[0].boxes.xyxy, results[0].boxes.cls, results[0].boxes.conf, masks
-        ):
-            x_min, y_min, x_max, y_max = box.cpu().numpy()
-            class_id = int(label.cpu().numpy())
-            bboxes.append(
-                BoundingBox(
-                    x0=int(x_min),
-                    y0=int(y_min),
-                    x1=int(x_max),
-                    y1=int(y_max),
-                    details=str(self.model.names[class_id]),
-                    confidence=float(conf.cpu().numpy()),
-                    mask=mask,
-                )
+        result = results[0]
+        if not len(result.boxes):
+            return []
+        boxes = result.boxes.cpu().numpy()
+        if result.masks is None:
+            masks = [None] * len(boxes)
+        else:
+            masks = self._scale_masks(result.masks.data, image.shape[:2])
+        return [
+            BoundingBox(
+                x0=int(box[0]),
+                y0=int(box[1]),
+                x1=int(box[2]),
+                y1=int(box[3]),
+                details=str(self.model.names[int(label)]),
+                confidence=float(confidence),
+                mask=mask,
             )
-        return bboxes
+            for box, label, confidence, mask in zip(
+                boxes.xyxy, boxes.cls, boxes.conf, masks
+            )
+        ]
+
+    def _scale_masks(
+        self, masks: torch.Tensor, image_size: tuple[int, int]
+    ) -> np.ndarray:
+        if not self.config.gpu_mask_resize or not masks.is_cuda:
+            scaled = ultralytics.utils.ops.scale_image(
+                masks.permute(1, 2, 0).cpu().numpy(), image_size
+            )
+            return scaled.transpose(2, 0, 1) > 0.5
+
+        height, width = image_size
+        mask_height, mask_width = masks.shape[-2:]
+        if (mask_height, mask_width) == image_size:
+            return (masks > 0.5).cpu().numpy()
+
+        # Match Ultralytics' removal of letterbox padding and OpenCV's sampling
+        # coordinates. Threshold on CUDA before copying the binary mask to RAM.
+        gain = min(mask_height / height, mask_width / width)
+        pad_x = (mask_width - width * gain) / 2
+        pad_y = (mask_height - height * gain) / 2
+        cropped = masks[
+            ...,
+            int(pad_y) : int(mask_height - pad_y),
+            int(pad_x) : int(mask_width - pad_x),
+        ]
+        binary = np.empty((len(masks), height, width), dtype=bool)
+        # Bound the temporary full-resolution floating-point allocation on CUDA.
+        for first in range(0, len(masks), 4):
+            last = first + 4
+            scaled = F.interpolate(
+                cropped[first:last, None].float(),
+                image_size,
+                mode="bilinear",
+                align_corners=False,
+            )
+            binary[first:last] = (scaled[:, 0] > 0.5).cpu().numpy()
+        return binary
+
+    def _predict_with_cached_backend(self, image: np.ndarray, **kwargs):
+        return Model.predict(self.model, image, **kwargs)
 
 
 @register_config("detection_vlm_model", name="openai", constructor=OpenAIDetectionVLM)
@@ -231,6 +275,8 @@ class YOLOEDetectionConfig(Config):
     output_size: int = 736
     verbose: bool = False
     cuda: bool = True
+    reuse_predictor: bool = False
+    gpu_mask_resize: bool = False
 
     @classmethod
     def load(cls, filepath):

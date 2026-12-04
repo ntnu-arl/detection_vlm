@@ -1,0 +1,5 @@
+string query
+---
+bool success
+string message
+uint64[] object_ids

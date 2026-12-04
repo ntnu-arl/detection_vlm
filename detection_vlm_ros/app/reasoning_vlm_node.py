@@ -31,40 +31,32 @@
 #
 """Reasoning VLM ROS node."""
 
-import csv
-import os
-import threading
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Optional
+from typing import Any
 
 import cv2
 import numpy as np
 import rclpy
-import yaml
 from rclpy.node import Node
 from sensor_msgs.msg import CompressedImage, Image
 from spark_config.config import Config, config_field
 from std_msgs.msg import Header
 
-import detection_vlm_python.models as models
-import detection_vlm_ros
+import detection_vlm_python.models  # noqa: F401 (registers model configs)
 from detection_vlm_msgs.srv import SetPrompt
 from detection_vlm_python import ReasoningOutput
 from detection_vlm_ros import ImageWorker, ImageWorkerConfig
-from detection_vlm_ros.ros_conversions import Conversions
-
-
-def to_sec(stamp):
-    return stamp.sec + stamp.nanosec * 1e-9
+from detection_vlm_ros.node_config import load_node_config
+from detection_vlm_ros.ros_conversions import Conversions, stamp_seconds
+from detection_vlm_ros.runtime_log import RuntimeLog
 
 
 @dataclass
 class ReasoningVLMNodeConfig(Config):
     """Configuration for Reasoning VLM Node."""
 
-    vlm: any = config_field("reason_vlm_model", default="openai")
+    vlm: Any = config_field("reason_vlm_model", default="openai")
     prompt: str = ""
     worker: ImageWorkerConfig = field(default_factory=ImageWorkerConfig)
     verbose: bool = False
@@ -82,35 +74,19 @@ class ReasoningVLMNode(Node):
     def __init__(self) -> None:
         """Initialize Reasoning VLM Node."""
         super().__init__("reasoning_vlm_node")
-        ros_config_params = (
-            self.declare_parameter("config", "").get_parameter_value().string_value
-        )
-
-        # Load configuration
-        config_path_param = (
-            self.declare_parameter("config_path", "").get_parameter_value().string_value
-        )
-        config_path = Path(config_path_param).expanduser().absolute()
-        if not config_path_param:
-            self.config = ReasoningVLMNodeConfig()
-        elif not config_path.exists():
-            self.get_logger().warn(f"config path '{config_path}' does not exist!")
-            self.config = ReasoningVLMNodeConfig()
-        else:
-            self.config = Config.load(ReasoningVLMNodeConfig, config_path)
-        overrides = yaml.safe_load(ros_config_params) if ros_config_params else {}
-        if overrides:
-            self.config.update(overrides)
+        self.config = load_node_config(self, ReasoningVLMNodeConfig)
         self.prompt = self.config.prompt
 
         # Initialize VLM model
         self.vlm_model = self.config.vlm.create()
         self.get_logger().info(f"Initializing with {self.config.show()}")
 
-        self.runtime_log_lock = threading.Lock()
-        self.runtime_log_file = None
-        self.runtime_log_writer = None
-        self._init_runtime_logger()
+        self.runtime_log = RuntimeLog(
+            self.get_logger(),
+            self.config.runtime_logging_enabled,
+            self.config.runtime_log_file,
+            ("select", "probability"),
+        )
 
         # Initialize ROS components
         self.worker = ImageWorker(
@@ -123,76 +99,6 @@ class ReasoningVLMNode(Node):
         self.image_pub = self.create_publisher(Image, "reasoning_image", 1)
         self.srv = self.create_service(SetPrompt, "set_prompt", self._handle_set_prompt)
         self.get_logger().info("Reasoning VLM finished initializing!")
-
-    def _init_runtime_logger(self) -> None:
-        if not self.config.runtime_logging_enabled:
-            return
-        log_path = Path(os.path.expandvars(self.config.runtime_log_file)).expanduser()
-        try:
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            write_header = not log_path.exists() or log_path.stat().st_size == 0
-            self.runtime_log_file = log_path.open("a", newline="", buffering=1)
-            self.runtime_log_writer = csv.DictWriter(
-                self.runtime_log_file,
-                fieldnames=[
-                    "wall_time_s",
-                    "ros_time_s",
-                    "module",
-                    "duration_ms",
-                    "select",
-                    "probability",
-                ],
-            )
-            if write_header:
-                self.runtime_log_writer.writeheader()
-            self.get_logger().info(f"Runtime logging enabled: {log_path}")
-        except Exception as e:
-            self.runtime_log_file = None
-            self.runtime_log_writer = None
-            self.get_logger().error(
-                f"Failed to initialize runtime logger at {log_path}: {e}"
-            )
-
-    def _close_runtime_logger(self) -> None:
-        with self.runtime_log_lock:
-            if self.runtime_log_file is None:
-                return
-            try:
-                self.runtime_log_file.close()
-            except Exception as e:
-                self.get_logger().warn(f"Failed to close runtime log file: {e}")
-            finally:
-                self.runtime_log_file = None
-                self.runtime_log_writer = None
-
-    def _log_runtime(
-        self,
-        module: str,
-        duration_ms: float,
-        header: Optional[Header] = None,
-        select: str = "",
-        probability: Optional[float] = None,
-    ) -> None:
-        if self.runtime_log_writer is None:
-            return
-        ros_time_s = ""
-        if header is not None and header.stamp is not None:
-            ros_time_s = f"{to_sec(header.stamp):.9f}"
-        row = {
-            "wall_time_s": f"{time.time():.9f}",
-            "ros_time_s": ros_time_s,
-            "module": module,
-            "duration_ms": f"{duration_ms:.3f}",
-            "select": select,
-            "probability": "" if probability is None else f"{probability:.6f}",
-        }
-        with self.runtime_log_lock:
-            if self.runtime_log_writer is None:
-                return
-            try:
-                self.runtime_log_writer.writerow(row)
-            except Exception as e:
-                self.get_logger().warn(f"Failed to write runtime log row: {e}")
 
     def _handle_set_prompt(self, req: SetPrompt, response):
         """Handle set prompt service call.
@@ -207,17 +113,19 @@ class ReasoningVLMNode(Node):
     def _spin_once(self, header: Header, image: np.ndarray) -> None:
         """Process incoming image message."""
         if self.config.verbose:
-            self.get_logger().info(f"Processing image at time {to_sec(header.stamp)}")
+            self.get_logger().info(
+                f"Processing image at time {stamp_seconds(header.stamp)}"
+            )
 
         start_time = time.time()
         reasoning_output: ReasoningOutput = self.vlm_model.reason(image, self.prompt)
         vlm_runtime_ms = (time.time() - start_time) * 1000.0
-        self._log_runtime(
+        self.runtime_log.write(
             "reasoning_vlm",
             vlm_runtime_ms,
             header,
             select=str(reasoning_output.select),
-            probability=reasoning_output.probability,
+            probability=f"{reasoning_output.probability:.6f}",
         )
 
         # Generate color based on probability (red→green)
@@ -295,7 +203,8 @@ class ReasoningVLMNode(Node):
             )
 
     def destroy_node(self) -> bool:
-        self._close_runtime_logger()
+        self.worker.stop()
+        self.runtime_log.close()
         return super().destroy_node()
 
 

@@ -6,6 +6,21 @@ vlm:
   output_size: 640
   verbose: False
   cuda: True
+  reuse_predictor: True
+  gpu_mask_resize: True
+
+object_query:
+  model: gpt-6.2-astra
+  reasoning_effort: high
+  service_tier: ultrafast
+  verify_keyviews: False
+  caption_workers: 6
+  request_timeout_s: 90.0
+  max_keyviews: 3
+  min_view_angle_deg: 25.0
+  crop_padding: 0.2
+  crop_max_side: 512
+  pending_views_per_label: 64
 
 prompt: "Detect stairs"
 worker:
@@ -31,7 +46,6 @@ semantic_objects_period_s: 4.0
 semantic_cluster_eps: 0.9
 semantic_cluster_min_points: 5
 semantic_object_min_voxels: 4
-semantic_object_min_confidence: 0.45
 semantic_object_node_height: 30.0
 semantic_object_node_radius: 0.7
 semantic_object_text_offset: 0.7
@@ -44,7 +58,6 @@ active_window_apply_to_updates: True
 active_window_apply_to_visualization: False
 semantic_visualization_voxel_size: 0.5
 semantic_visualization_max_points: 100000000
-semantic_object_visualization_voxel_size: 0.0
 semantic_object_max_dirty_labels_per_cycle: 4
 max_active_update_points: 300000
 runtime_logging_enabled: False

@@ -37,15 +37,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
 
-import cv2
 import numpy as np
 import open3d as o3d
 import rclpy
 import tf2_ros
-import tf2_sensor_msgs.tf2_sensor_msgs as tf2sm
-import yaml
 from builtin_interfaces.msg import Duration as DurationMsg
-from geometry_msgs.msg import Point, Pose, TransformStamped
+from geometry_msgs.msg import Pose
 from rcl_interfaces.msg import SetParametersResult
 from rclpy.duration import Duration
 from rclpy.node import Node
@@ -56,54 +53,33 @@ from std_msgs.msg import Header
 from vision_msgs.msg import BoundingBox3D, BoundingBox3DArray
 from visualization_msgs.msg import Marker, MarkerArray
 
-import detection_vlm_python.models as models
-import detection_vlm_ros
+import detection_vlm_python.models  # noqa: F401 (registers model configs)
 import detection_vlm_ros.point_cloud2 as pc2
 from detection_vlm_msgs.srv import SetPrompt
 from detection_vlm_python import BoundingBox
 from detection_vlm_ros import ImageWorker, ImageWorkerConfig
-from detection_vlm_ros.ros_conversions import Conversions
-
-
-def to_sec(stamp):
-    return stamp.sec + stamp.nanosec * 1e-9
-
-
-@dataclass
-class Translation(Config):
-    x: float = 0.0
-    y: float = 0.0
-    z: float = 0.0
-
-
-@dataclass
-class Quaternion(Config):
-    x: float = 0.0
-    y: float = 0.0
-    z: float = 0.0
-    w: float = 1.0
-
-
-@dataclass
-class Lidar2BodyTransform(Config):
-    translation: Translation = field(default_factory=Translation)
-    quaternion: Quaternion = field(default_factory=Quaternion)
-
-
-@dataclass
-class CameraIntrinsics(Config):
-    fx: float = None
-    fy: float = None
-    cx: float = None
-    cy: float = None
-
-
-@dataclass
-class DistortionCoeffs(Config):
-    k1: float = None
-    k2: float = None
-    p1: float = None
-    p2: float = None
+from detection_vlm_ros.node_config import (
+    CameraIntrinsics,
+    DistortionCoeffs,
+    Lidar2BodyTransform,
+    load_node_config,
+)
+from detection_vlm_ros.ros_conversions import Conversions, stamp_seconds
+from detection_vlm_ros.sensor_geometry import (
+    CameraCalibration,
+    camera_to_target,
+    dbscan_clusters,
+    front_surface,
+    lidar_points_in_target,
+    points_in_mask,
+    tf_time,
+)
+from detection_vlm_ros.visualization import (
+    BOX_EDGES,
+    box_corners,
+    draw_detections,
+    point,
+)
 
 
 @dataclass
@@ -145,26 +121,8 @@ class DetectionVLMNode(Node):
     def __init__(self) -> None:
         """Initialize the Detection VLM ROS node."""
         super().__init__("detection_vlm_node")
-        ros_config_params = (
-            self.declare_parameter("config", "").get_parameter_value().string_value
-        )
-        # Load configuration
-        config_path_param = (
-            self.declare_parameter("config_path", "").get_parameter_value().string_value
-        )
-        config_path = Path(config_path_param).expanduser().absolute()
-        if not config_path_param:
-            self.config = DetectionVLMNodeConfig()
-        elif not config_path.exists():
-            self.get_logger().warn(f"config path '{config_path}' does not exist!")
-            self.config = DetectionVLMNodeConfig()
-        else:
-            self.config = Config.load(DetectionVLMNodeConfig, config_path)
-        overrides = yaml.safe_load(ros_config_params) if ros_config_params else {}
-        if overrides:
-            self.config.update(overrides)
+        self.config = load_node_config(self, DetectionVLMNodeConfig)
         self.prompt = self.config.prompt
-        self._initialized = False
         # Initialize VLM model
         self.vlm_model = self.config.vlm.create()
         self.confidence_threshold = getattr(
@@ -237,14 +195,9 @@ class DetectionVLMNode(Node):
 
         self.boxes_id = 0
 
-        self.fx = self.config.camera_intrinsics.fx
-        self.fy = self.config.camera_intrinsics.fy
-        self.cx = self.config.camera_intrinsics.cx
-        self.cy = self.config.camera_intrinsics.cy
-        self.k1 = self.config.distortion_coeffs.k1
-        self.k2 = self.config.distortion_coeffs.k2
-        self.p1 = self.config.distortion_coeffs.p1
-        self.p2 = self.config.distortion_coeffs.p2
+        self.calibration = CameraCalibration.from_config(
+            self.config.camera_intrinsics, self.config.distortion_coeffs
+        )
 
         # Set up TF2 listener
         self.tf_buffer = tf2_ros.Buffer(cache_time=Duration(seconds=30.0))
@@ -269,18 +222,11 @@ class DetectionVLMNode(Node):
         """Callback to process incoming camera info messages.
         :param msg: Incoming CameraInfo message.
         """
-        self.fx = msg.k[0]
-        self.fy = msg.k[4]
-        self.cx = msg.k[2]
-        self.cy = msg.k[5]
-        self.k1 = msg.d[0] if len(msg.d) > 0 else None
-        self.k2 = msg.d[1] if len(msg.d) > 1 else None
-        self.p1 = msg.d[2] if len(msg.d) > 2 else None
-        self.p2 = msg.d[3] if len(msg.d) > 3 else None
-        # Unsubscribe after receiving the first message
+        self.calibration = calibration = CameraCalibration.from_message(msg)
         self.destroy_subscription(self.camera_info_sub)
         self.get_logger().info(
-            f"Camera intrinsics set: fx={self.fx}, fy={self.fy}, cx={self.cx}, cy={self.cy}"
+            f"Camera intrinsics set: fx={calibration.fx}, fy={calibration.fy}, "
+            f"cx={calibration.cx}, cy={calibration.cy}"
         )
 
     def _on_parameter_update(self, params):
@@ -298,11 +244,6 @@ class DetectionVLMNode(Node):
                 )
         return SetParametersResult(successful=True)
 
-    def _tf_time(self, stamp):
-        if self.config.use_tf_current_time:
-            return rclpy.time.Time()
-        return rclpy.time.Time.from_msg(stamp)
-
     def _pcl_callback(self, msg: PointCloud2) -> None:
         """Callback to process incoming point cloud messages.
         :param msg: Incoming PointCloud2 message.
@@ -311,63 +252,19 @@ class DetectionVLMNode(Node):
             body2world = self.tf_buffer.lookup_transform(
                 self.config.target_frame,
                 self.config.body_frame,
-                self._tf_time(msg.header.stamp),
+                tf_time(msg.header.stamp, self.config.use_tf_current_time),
                 Duration(seconds=3.0),
             )
-            lidar2body = TransformStamped()
-            lidar2body.header.frame_id = self.config.body_frame
-            lidar2body.header.stamp = self.get_clock().now().to_msg()
-            lidar2body.child_frame_id = "lidar"
-            lidar2body.transform.translation.x = (
-                self.config.lidar_to_body_transform.translation.x
+            points = lidar_points_in_target(
+                msg,
+                self.config.lidar_to_body_transform,
+                body2world,
+                self.get_clock().now().to_msg(),
+                self.config.min_point_r,
+                self.config.max_point_r,
+                dtype=np.float64,
             )
-            lidar2body.transform.translation.y = (
-                self.config.lidar_to_body_transform.translation.y
-            )
-            lidar2body.transform.translation.z = (
-                self.config.lidar_to_body_transform.translation.z
-            )
-            lidar2body.transform.rotation.x = (
-                self.config.lidar_to_body_transform.quaternion.x
-            )
-            lidar2body.transform.rotation.y = (
-                self.config.lidar_to_body_transform.quaternion.y
-            )
-            lidar2body.transform.rotation.z = (
-                self.config.lidar_to_body_transform.quaternion.z
-            )
-            lidar2body.transform.rotation.w = (
-                self.config.lidar_to_body_transform.quaternion.w
-            )
-            # compute inverse transform
-            body_cloud = tf2sm.do_transform_cloud(msg, lidar2body)
-            points_body = np.array(
-                list(
-                    pc2.read_points(
-                        body_cloud, field_names=("x", "y", "z"), skip_nans=True
-                    )
-                )
-            )
-            # Get indices of points within min/max radius
-            dists = np.linalg.norm(points_body, axis=1)
-            valid_indices = np.where(
-                (dists >= self.config.min_point_r) & (dists <= self.config.max_point_r)
-            )[0]
-            if valid_indices.size == 0:
-                return
-
-            transformed_cloud = tf2sm.do_transform_cloud(body_cloud, body2world)
-
-            # Convert to numpy array
-            points = np.array(
-                list(
-                    pc2.read_points(
-                        transformed_cloud, field_names=("x", "y", "z"), skip_nans=True
-                    )
-                )
-            )
-            points = points[valid_indices]
-            if points.size == 0:
+            if not len(points):
                 return
 
             # Convert to Open3D cloud and merge
@@ -425,16 +322,11 @@ class DetectionVLMNode(Node):
         :param image: Input image as a NumPy array.
         """
         if self.config.verbose:
-            self.get_logger().info(f"Processing image at time {to_sec(header.stamp)}")
-        if (
-            self.k1 is not None
-            and self.k2 is not None
-            and self.p1 is not None
-            and self.p2 is not None
-        ):
-            K = np.array([[self.fx, 0, self.cx], [0, self.fy, self.cy], [0, 0, 1]])
-            D = np.array([self.k1, self.k2, self.p1, self.p2])
-            image = cv2.undistort(image, K, D)
+            self.get_logger().info(
+                f"Processing image at time {stamp_seconds(header.stamp)}"
+            )
+        calibration = self.calibration
+        image = calibration.undistort(image)
 
         start_time = time.time()
         bboxes: List[BoundingBox] = self.vlm_model.detect(
@@ -448,85 +340,17 @@ class DetectionVLMNode(Node):
             self.get_logger().info(
                 f"Detected {len(bboxes)} objects in {time.time() - start_time:.2f} seconds."
             )
-        detection_image = image.copy()
-        detection_image = cv2.cvtColor(detection_image, cv2.COLOR_RGB2BGR)
-        for bbox in bboxes:
-            if bbox.details in self.class_colors:
-                random_color = self.class_colors[bbox.details]
-            else:
-                random_color = tuple(np.random.randint(0, 255, size=3).tolist())
-            random_color_bgr = (random_color[2], random_color[1], random_color[0])
-            cv2.rectangle(
-                detection_image,
-                (bbox.x0, bbox.y0),
-                (bbox.x1, bbox.y1),
-                random_color_bgr,
-                2,
-            )
-            text = bbox.details
-            if bbox.confidence is not None:
-                text += f" {bbox.confidence:.2f}"
-            cv2.putText(
-                detection_image,
-                text,
-                (bbox.x0, bbox.y0 - 10),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.9,
-                random_color_bgr,
-                2,
-            )
-            if bbox.mask is not None:
-                colored_mask = np.zeros_like(detection_image, dtype=np.uint8)
-                colored_mask[bbox.mask] = random_color_bgr
-                alpha = 0.5
-                detection_image = cv2.addWeighted(
-                    detection_image, 1.0, colored_mask, alpha, 0
-                )
 
-        ros_image = Conversions.to_sensor_image(detection_image)
-        self.detections_image_pub.publish(ros_image)
+        def color_for_label(label):
+            if label in self.class_colors:
+                return self.class_colors[label]
+            return tuple(np.random.randint(0, 255, size=3).tolist())
 
-        if len(self.accumulated_cloud.points) > 0 and self.fx is not None:
-            self.process_3d_bboxes(header, bboxes, self.accumulated_cloud)
+        annotated = draw_detections(image, bboxes, color_for_label)
+        self.detections_image_pub.publish(Conversions.to_sensor_image(annotated))
 
-    @staticmethod
-    def get_points_in_mask(
-        points_3d: np.ndarray, proj_points_uv: np.ndarray, mask: np.ndarray
-    ) -> np.ndarray:
-        """Return 3D points whose projections lie inside the mask."""
-        points_in_mask, _ = DetectionVLMNode.get_points_and_uv_in_mask(
-            points_3d, proj_points_uv, mask
-        )
-        return points_in_mask
-
-    @staticmethod
-    def get_points_and_uv_in_mask(
-        points_3d: np.ndarray, proj_points_uv: np.ndarray, mask: np.ndarray
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        """Return 3D points and projected UVs whose projections lie inside the mask."""
-        H, W = mask.shape
-        uv = np.round(proj_points_uv).astype(int)
-
-        valid = (
-            (uv[:, 0] >= 0)
-            & (uv[:, 0] < W)
-            & (uv[:, 1] >= 0)
-            & (uv[:, 1] < H)
-            & (points_3d[:, 2] > 0)
-        )
-
-        uv_valid = uv[valid]
-        pts_valid = points_3d[valid]
-        mask_values = mask[uv_valid[:, 1], uv_valid[:, 0]]
-        inside_mask = mask_values.astype(bool)
-        return pts_valid[inside_mask], uv_valid[inside_mask]
-
-    @staticmethod
-    def _camera_to_world(
-        points_camera: np.ndarray, rot: np.ndarray, t: np.ndarray
-    ) -> np.ndarray:
-        """Transform Nx3 points from the camera frame into the target frame."""
-        return (rot.T @ (points_camera - t.T).T).T
+        if len(self.accumulated_cloud.points) > 0 and calibration.fx is not None:
+            self.process_3d_bboxes(header, bboxes, self.accumulated_cloud, calibration)
 
     def _get_detection_points(
         self,
@@ -536,9 +360,7 @@ class DetectionVLMNode(Node):
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Get projected map points associated with a 2D detection."""
         if self.config.use_masks_for_projection and bbox.mask is not None:
-            return self.get_points_and_uv_in_mask(
-                points_camera, proj_points_uv, bbox.mask
-            )
+            return points_in_mask(points_camera, proj_points_uv, bbox.mask)
 
         uv = np.round(proj_points_uv).astype(int)
         mask = (
@@ -558,24 +380,11 @@ class DetectionVLMNode(Node):
         t: np.ndarray,
     ) -> Tuple[np.ndarray, List[Tuple[float, float, float, float]]]:
         """Select a DBSCAN cluster and prepare optional debug points."""
-        cloud = o3d.geometry.PointCloud()
-        cloud.points = o3d.utility.Vector3dVector(box_points_camera)
-        labels = np.array(
-            cloud.cluster_dbscan(
-                eps=self.config.eps_dbscan,
-                min_points=self.config.min_points_per_cluster,
-                print_progress=False,
-            )
+        clusters = dbscan_clusters(
+            box_points_camera,
+            self.config.eps_dbscan,
+            self.config.min_points_per_cluster,
         )
-        valid_labels = labels[labels >= 0]
-        if len(valid_labels) == 0:
-            return np.empty((0, 3)), []
-
-        clusters = [
-            box_points_camera[labels == label]
-            for label in np.unique(labels)
-            if label != -1
-        ]
         if not clusters:
             return np.empty((0, 3)), []
 
@@ -593,7 +402,7 @@ class DetectionVLMNode(Node):
         debug_points = []
         if self.config.publish_debug_clusters:
             for cluster_idx, cluster in enumerate(clusters):
-                cluster_world = self._camera_to_world(cluster, rot, t)
+                cluster_world = camera_to_target(cluster, rot, t)
                 color = (
                     selected_color
                     if cluster_idx == selected_idx
@@ -603,7 +412,7 @@ class DetectionVLMNode(Node):
                     self._build_colored_point_entries(cluster_world, color)
                 )
 
-        return self._camera_to_world(clusters[selected_idx], rot, t), debug_points
+        return camera_to_target(clusters[selected_idx], rot, t), debug_points
 
     def _select_front_surface_points(
         self,
@@ -614,71 +423,37 @@ class DetectionVLMNode(Node):
         t: np.ndarray,
     ) -> Tuple[np.ndarray, List[Tuple[float, float, float, float]]]:
         """Select a robust front surface from projected accumulated points."""
-        if len(box_points_camera) == 0:
-            return np.empty((0, 3)), []
-
-        cell_size = max(1, int(self.config.front_surface_cell_size_px))
-        abs_depth_band = max(1e-3, float(self.config.front_surface_depth_band))
-        rel_depth_band = max(0.0, float(self.config.front_surface_depth_band_scale))
-        depth_percentile = float(
-            np.clip(self.config.front_surface_depth_percentile, 0.0, 100.0)
+        selected_camera, rejected_camera = front_surface(
+            box_points_camera, box_uv, self.config
         )
-
-        cell_indices = np.floor(box_uv / cell_size).astype(np.int32)
-        _, inverse = np.unique(cell_indices, axis=0, return_inverse=True)
-
-        keep_mask = np.zeros(len(box_points_camera), dtype=bool)
-        for cell_idx in range(np.max(inverse) + 1):
-            cell_mask = inverse == cell_idx
-            cell_depths = box_points_camera[cell_mask, 2]
-            if len(cell_depths) >= 3:
-                front_depth = np.percentile(cell_depths, depth_percentile)
-            else:
-                front_depth = np.min(cell_depths)
-            depth_band = max(abs_depth_band, rel_depth_band * front_depth)
-            keep_mask[cell_mask] = cell_depths <= (front_depth + depth_band)
-
-        selected_camera = box_points_camera[keep_mask]
-        if len(selected_camera) < self.config.min_points_per_cluster:
+        if (
+            not len(selected_camera)
+            or len(selected_camera) < self.config.min_points_per_cluster
+        ):
             return np.empty((0, 3)), []
-
-        if len(selected_camera) >= 6:
-            selected_cloud = o3d.geometry.PointCloud()
-            selected_cloud.points = o3d.utility.Vector3dVector(selected_camera)
-            nb_neighbors = min(8, len(selected_camera) - 1)
-            if nb_neighbors >= 3:
-                selected_cloud, _ = selected_cloud.remove_statistical_outlier(
-                    nb_neighbors=nb_neighbors,
-                    std_ratio=max(
-                        0.1, float(self.config.front_surface_outlier_std_ratio)
-                    ),
-                )
-                selected_camera = np.asarray(selected_cloud.points)
-                if len(selected_camera) < self.config.min_points_per_cluster:
-                    return np.empty((0, 3)), []
 
         debug_points = []
         if self.config.publish_debug_clusters:
-            selected_world = self._camera_to_world(selected_camera, rot, t)
+            selected_world = camera_to_target(selected_camera, rot, t)
             debug_points.extend(
                 self._build_colored_point_entries(selected_world, selected_color)
             )
-            rejected_camera = box_points_camera[~keep_mask]
             if len(rejected_camera) > 0:
-                rejected_world = self._camera_to_world(rejected_camera, rot, t)
+                rejected_world = camera_to_target(rejected_camera, rot, t)
                 debug_points.extend(
                     self._build_colored_point_entries(
                         rejected_world, self._random_color_from_points(rejected_world)
                     )
                 )
 
-        return self._camera_to_world(selected_camera, rot, t), debug_points
+        return camera_to_target(selected_camera, rot, t), debug_points
 
     def process_3d_bboxes(
         self,
         header: Header,
         bboxes: List[BoundingBox],
         cloud_map: o3d.geometry.PointCloud,
+        calibration: Optional[CameraCalibration] = None,
     ) -> None:
         """Project detections into the map, associate points, and publish 3D boxes."""
         try:
@@ -689,7 +464,7 @@ class DetectionVLMNode(Node):
             transform = self.tf_buffer.lookup_transform(
                 self.config.camera_frame,
                 self.config.target_frame,
-                self._tf_time(header.stamp),
+                tf_time(header.stamp, self.config.use_tf_current_time),
                 Duration(seconds=3.0),
             )
 
@@ -717,9 +492,8 @@ class DetectionVLMNode(Node):
             if len(points_camera) == 0:
                 return
 
-            u = (points_camera[:, 0] * self.fx / points_camera[:, 2]) + self.cx
-            v = (points_camera[:, 1] * self.fy / points_camera[:, 2]) + self.cy
-            proj_points_uv = np.stack((u, v), axis=-1)
+            calibration = calibration or self.calibration
+            proj_points_uv = calibration.project(points_camera)
 
             bbs3d = BoundingBox3DArray()
             bbs3d.header = header
@@ -837,43 +611,8 @@ class DetectionVLMNode(Node):
             m.action = Marker.ADD
             m.pose = box.center
 
-            # Define 8 corners of the bounding box
-            dx, dy, dz = box.size.x / 2.0, box.size.y / 2.0, box.size.z / 2.0
-            corners = [
-                (-dx, -dy, -dz),
-                (dx, -dy, -dz),
-                (dx, dy, -dz),
-                (-dx, dy, -dz),
-                (-dx, -dy, dz),
-                (dx, -dy, dz),
-                (dx, dy, dz),
-                (-dx, dy, dz),
-            ]
-
-            # Define edges as pairs of corner indices
-            edges = [
-                (0, 1),
-                (1, 2),
-                (2, 3),
-                (3, 0),  # bottom face
-                (4, 5),
-                (5, 6),
-                (6, 7),
-                (7, 4),  # top face
-                (0, 4),
-                (1, 5),
-                (2, 6),
-                (3, 7),  # vertical edges
-            ]
-
-            # Add edge points
-            for start, end in edges:
-                p1 = Point()
-                p1.x, p1.y, p1.z = corners[start]
-                p2 = Point()
-                p2.x, p2.y, p2.z = corners[end]
-                m.points.append(p1)
-                m.points.append(p2)
+            corners = box_corners((box.size.x, box.size.y, box.size.z))
+            m.points = [point(corners[i]) for edge in BOX_EDGES for i in edge]
 
             # Line color and thickness
             random_color = tuple(np.random.rand(3).tolist())
@@ -901,7 +640,7 @@ class DetectionVLMNode(Node):
             label.pose = Pose()
             label.pose.position.x = box.center.position.x
             label.pose.position.y = box.center.position.y
-            label.pose.position.z = box.center.position.z + (box.size.z / 2.0) + 0.2
+            label.pose.position.z = box.center.position.z + box.size.z / 2.0 + 0.2
             label.pose.orientation.w = 1.0
 
             label.scale.z = 1.0

@@ -198,9 +198,14 @@ Important config options:
 The semantic map node builds a persistent semantic voxel map from image
 detections and LiDAR geometry. Incoming point clouds are transformed through the
 configured `lidar_to_body_transform` and the body-to-target TF, then accumulated
-as geometry in `target_frame`. Each processed image updates per-voxel semantic
-scores and periodically publishes a colored semantic cloud and clustered object
-markers.
+as geometry in `target_frame`. Only detections with segmentation masks update
+voxel scores. The mapper projects points into each mask before applying the
+configured association method.
+
+To extract objects, the mapper clusters active voxel centers of the same label
+at the map's native resolution. It caches objects per label and rebuilds the
+affected labels when voxel membership or confidence changes. Each object carries
+the mean confidence of its voxels.
 
 Launch:
 
@@ -256,14 +261,53 @@ Important config options:
 - `publish_semantic_objects` and `semantic_objects_period_s`: enable and rate
   limit semantic object marker publishing.
 - `semantic_cluster_eps`, `semantic_cluster_min_points`,
-  `semantic_object_min_voxels`, `semantic_object_min_confidence`: object
-  clustering and filtering parameters.
+  and `semantic_object_min_voxels` control the neighbor distance and minimum
+  cluster sizes for object extraction.
+- `semantic_object_max_dirty_labels_per_cycle` bounds the number of changed
+  labels rebuilt per object publication.
 - `active_window_enabled`: update only a local window around `body_frame`.
   `active_window_apply_to_updates` limits computation during map updates.
 - `semantic_visualization_voxel_size` and `semantic_visualization_max_points`:
   downsample the published map for RViz performance.
 - `max_active_update_points`: cap the number of map points projected into each
   image update.
+
+#### Natural-language object queries
+
+Each published object has one to three padded key views from exploration. A
+cluster is promoted to an object once a real crop shares voxel support with it.
+Crops compete online based on mask support, image quality, and camera bearing.
+Each crop outlines the detector mask in cyan. Object IDs and captions last for
+the life of the running mapper. Cluster splits, merges, or relabeling can change
+which IDs survive.
+
+Rebuild and source the ROS 2 workspace to generate the query service. Set
+`OPENAI_API_KEY` in the environment that launches the semantic mapper. After
+mapping, submit a query while the mapper is still running.
+
+```bash
+ros2 service call /semantic_map/query_objects detection_vlm_msgs/srv/QueryObjects \
+  '{query: "Show me somewhere to sit near a window."}'
+```
+
+A query captions objects that have no cached caption, then sends
+the object inventory with labels, centroids, bounding boxes, and captions to
+OpenAI for shortlisting. Set `object_query.verify_keyviews` to `true` to add a
+separate yes/no VLM call for each shortlisted object.
+
+The `object_query` YAML group controls the model, reasoning effort, service
+tier, caption concurrency, and crop selection. The defaults use
+`gpt-6.2-astra` with `high` reasoning and the `ultrafast` API tier. Ultrafast
+requires eligible API access and uses different pricing. Choose `auto` to
+use the OpenAI project's configured tier.
+
+- `/semantic_map/query_result_markers` shows cyan boxes with ranked labels in
+  RViz. Add a MarkerArray display and set its durability to Transient Local
+  to receive the latest result when opening RViz after a query.
+- `/semantic_map/query_result_poses` is a transient-local
+  `geometry_msgs/msg/PoseArray` of centroids in the map frame. The pose order
+  matches the ranked object IDs in the service response. An empty successful
+  result clears both displays.
 
 ### Q&A VLM
 

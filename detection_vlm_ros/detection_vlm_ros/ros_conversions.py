@@ -36,6 +36,10 @@ import numpy as np
 from sensor_msgs.msg import CompressedImage, Image
 
 
+def stamp_seconds(stamp) -> float:
+    return stamp.sec + stamp.nanosec * 1e-9
+
+
 class Conversions:
     """Conversion namespace."""
 

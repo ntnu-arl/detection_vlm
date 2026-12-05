@@ -13,6 +13,26 @@ launch:
     default: $(find-pkg-share detection_vlm_ros)/config/semantic_mapping_yoloe.yaml
     description: Path to the configuration file
 
+# - arg:
+#     name: model_path
+#     default: $(env HOME)/workspaces/ws_vlm/yoloe-11l-seg-pf.pt
+#     description: Path to the prompt-free YOLOE segmentation weights
+
+- arg:
+    name: use_sim_time
+    default: 'false'
+    description: Use the ROS clock published during bag replay
+
+- arg:
+    name: image_interval_s
+    default: '0.5'
+    description: Minimum time between processed image stamps in seconds
+
+- arg:
+    name: runtime_log_file
+    default: /tmp/semantic_map_runtimes.csv
+    description: Path to the mapper runtime CSV
+
 - arg:
     name: system_prompt_path
     default: $(find-pkg-share detection_vlm_ros)/prompts/detection_system_prompt.txt
@@ -63,11 +83,27 @@ launch:
     output: screen
     on_exit: shutdown
     launch-prefix: $(var python_env)
+    env:
+    - name: OMP_NUM_THREADS
+      value: $(env OMP_NUM_THREADS 4)
+    - name: OPENBLAS_NUM_THREADS
+      value: $(env OPENBLAS_NUM_THREADS 2)
+    - name: OPENCV_FOR_THREADS_NUM
+      value: $(env OPENCV_FOR_THREADS_NUM 2)
     param:
+    - name: use_sim_time
+      value: $(var use_sim_time)
+      type: bool
     - name: "config_path"
       value: "$(var config_path)"
     - name: config
-      value: '{vlm: {system_prompt_path: $(var system_prompt_path)}, target_frame: $(var target_frame), camera_frame: $(var camera_frame), body_frame: $(var body_frame), classes_file: $(var classes_file)}'
+      value: >-
+        {vlm: {model: "$(var model_path)", system_prompt_path: "$(var system_prompt_path)"},
+        target_frame: "$(var target_frame)", camera_frame: "$(var camera_frame)",
+        body_frame: "$(var body_frame)", classes_file: "$(var classes_file)",
+        runtime_logging_enabled: true, runtime_log_file: "$(var runtime_log_file)",
+        verbose: false, worker: {min_separation_s: $(var image_interval_s)},
+        semantic_publish_min_observations: 2}
       type: str
     remap:
     - from: "/semantic_map/input_image"

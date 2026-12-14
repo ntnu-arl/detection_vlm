@@ -43,23 +43,27 @@ import cv2
 import numpy as np
 import rclpy
 import tf2_ros
-from geometry_msgs.msg import PoseArray
+from geometry_msgs.msg import PoseArray, PoseStamped
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.time import Time
 from scipy.spatial.transform import Rotation as R
 from sensor_msgs.msg import CameraInfo, CompressedImage, Image, PointCloud2, PointField
 from spark_config.config import Config, config_field
 from std_msgs.msg import Header
+from std_srvs.srv import Trigger
 from visualization_msgs.msg import MarkerArray
 
 import detection_vlm_python.models  # noqa: F401 (registers model configs)
 from detection_vlm_msgs.srv import QueryObjects, SetPrompt
 from detection_vlm_python import BoundingBox
 from detection_vlm_ros import ImageWorker, ImageWorkerConfig
+from detection_vlm_ros.image_self_mask import ImageSelfMask, ImageSelfMaskConfig
 from detection_vlm_ros.lidar_arrays import LidarCloudTransform
+from detection_vlm_ros.map_export import save_semantic_map
 from detection_vlm_ros.node_config import (
     CameraIntrinsics,
     DistortionCoeffs,
@@ -72,7 +76,7 @@ from detection_vlm_ros.object_keyviews import (
     ObjectTracker,
     make_keyview,
 )
-from detection_vlm_ros.object_query import ObjectQuery, ObjectQueryConfig
+from detection_vlm_ros.object_query import ObjectQuery, ObjectQueryConfig, ObjectQueryTrace
 from detection_vlm_ros.ros_conversions import Conversions
 from detection_vlm_ros.runtime_log import RuntimeLog
 from detection_vlm_ros.semantic_voxels import SemanticVoxelMap, unique_voxel_keys
@@ -87,6 +91,7 @@ from detection_vlm_ros.sensor_geometry import (
 from detection_vlm_ros.spatial_clusters import largest_two_point_dbscan_cluster
 from detection_vlm_ros.visualization import (
     draw_detections,
+    query_goal_pose,
     query_result_messages,
     semantic_object_markers,
 )
@@ -100,6 +105,7 @@ class SemanticMapNodeConfig(Config):
     prompt: str = ""
     worker: ImageWorkerConfig = field(default_factory=ImageWorkerConfig)
     object_query: ObjectQueryConfig = field(default_factory=ObjectQueryConfig)
+    self_mask: ImageSelfMaskConfig = field(default_factory=ImageSelfMaskConfig)
     verbose: bool = False
     target_frame: str = "world"
     camera_frame: str = "camera"
@@ -110,6 +116,7 @@ class SemanticMapNodeConfig(Config):
     min_point_r: float = 0.5
     max_point_r: float = 20.0
     use_tf_current_time: bool = False
+    camera_time_offset_s: float = 0.0
     voxel_size: float = 0.10
     min_points_per_cluster: int = 8
     eps_dbscan: float = 0.3
@@ -135,7 +142,7 @@ class SemanticMapNodeConfig(Config):
     # Accepted for compatibility with existing configs. Objects use voxel-level thresholds.
     semantic_object_min_confidence: float = 0.4
     semantic_object_node_height: float = 3.0
-    semantic_object_node_radius: float = 0.18
+    semantic_object_node_radius: float = 0.02
     semantic_object_text_offset: float = 0.22
     show_confidence: bool = False
     active_window_enabled: bool = True
@@ -152,6 +159,7 @@ class SemanticMapNodeConfig(Config):
     max_active_update_points: int = 30000
     runtime_logging_enabled: bool = False
     runtime_log_file: str = "/tmp/semantic_map_runtimes.csv"
+    map_save_directory: str = "/data/semantic_maps"
     camera_intrinsics: CameraIntrinsics = field(default_factory=CameraIntrinsics)
     distortion_coeffs: DistortionCoeffs = field(default_factory=DistortionCoeffs)
 
@@ -164,6 +172,7 @@ class SemanticMapNode(Node):
     def __init__(self) -> None:
         super().__init__("semantic_map_node")
         self.config = load_node_config(self, SemanticMapNodeConfig)
+        self.image_self_mask = ImageSelfMask(self.config.self_mask)
         self.prompt = self.config.prompt
         self.vlm_model = self.config.vlm.create()
         self.confidence_threshold = getattr(
@@ -272,6 +281,9 @@ class SemanticMapNode(Node):
             for idx in range(len(self.label_names))
         }
         self.object_query: Optional[ObjectQuery] = None
+        self.map_export_session: Optional[Path] = None
+        self.pending_query_goals: Deque[MappedObject] = deque()
+        self.highlighted_query_goal: Optional[MappedObject] = None
         self.query_callback_group = MutuallyExclusiveCallbackGroup()
         self.query_service = self.create_service(
             QueryObjects,
@@ -284,6 +296,25 @@ class SemanticMapNode(Node):
         )
         self.query_poses_pub = self.create_publisher(
             PoseArray, "query_result_poses", latched_qos
+        )
+        self.query_goal_pub = self.create_publisher(
+            PoseStamped, "/move_base_simple/goal", 10
+        )
+        self.publish_next_goal_service = self.create_service(
+            Trigger,
+            "publish_next_goal",
+            self._handle_publish_next_goal,
+            callback_group=self.query_callback_group,
+        )
+        self.clear_query_results_service = self.create_service(
+            Trigger,
+            "clear_query_results",
+            self._handle_clear_query_results,
+            callback_group=self.query_callback_group,
+        )
+        self.save_map_service = self.create_service(
+            Trigger, "save_map", self._handle_save_map,
+            callback_group=self.query_callback_group,
         )
 
         self.semantic_map_timer = None
@@ -389,7 +420,9 @@ class SemanticMapNode(Node):
 
         start_time = time.time()
         bboxes: List[BoundingBox] = self.vlm_model.detect(
-            image, self.prompt, confidence_threshold=self.confidence_threshold
+            cv2.cvtColor(image, cv2.COLOR_RGB2BGR),
+            self.prompt,
+            confidence_threshold=self.confidence_threshold,
         )
         detection_ms = (time.time() - start_time) * 1000.0
         self.runtime_log.write(
@@ -403,12 +436,16 @@ class SemanticMapNode(Node):
                 f"Detected {len(bboxes)} objects in {detection_ms:.2f} ms."
             )
 
+        bboxes = self.image_self_mask.filter_detections(bboxes, image.shape)
         if self.detections_image_pub.get_subscription_count():
             self._publish_detections_image(image, bboxes)
         if calibration.fx is None or not any(bbox.mask is not None for bbox in bboxes):
             return
 
-        active_center = self._lookup_active_window_center(header.stamp)
+        image_tf_time = self._image_tf_time(header.stamp)
+        if image_tf_time is None:
+            return
+        active_center = self._lookup_active_window_center(image_tf_time)
         with self.map_lock:
             self.latest_output_stamp = header.stamp
         active_points = self.voxel_map.active_geometry(active_center)
@@ -417,7 +454,7 @@ class SemanticMapNode(Node):
 
         started = time.perf_counter()
         updated = self._update_semantic_map(
-            header, bboxes, active_points, image, calibration
+            image_tf_time, bboxes, active_points, image, calibration
         )
         self.runtime_log.write(
             "semantic_map_update",
@@ -436,7 +473,9 @@ class SemanticMapNode(Node):
             bboxes,
             lambda label: self.class_colors.get(label) or self._color_for_label(label),
         )
-        self.detections_image_pub.publish(Conversions.to_sensor_image(annotated))
+        self.detections_image_pub.publish(
+            Conversions.to_sensor_image(annotated, encoding="bgr8")
+        )
 
     @classmethod
     def _color_for_label(cls, label: str) -> Tuple[int, int, int]:
@@ -449,14 +488,25 @@ class SemanticMapNode(Node):
             64 + digest[2] % 160,
         )
 
-    def _lookup_active_window_center(self, stamp) -> Optional[np.ndarray]:
+    def _image_tf_time(self, stamp) -> Optional[Time]:
+        lookup_time = tf_time(stamp, self.config.use_tf_current_time)
+        offset = self.config.camera_time_offset_s
+        if self.config.use_tf_current_time or offset == 0.0:
+            return lookup_time
+        corrected_ns = lookup_time.nanoseconds + round(offset * 1e9)
+        if lookup_time.nanoseconds == 0 or corrected_ns <= 0:
+            self.get_logger().warn("Camera timestamp is invalid for the configured TF time offset.")
+            return None
+        return Time(nanoseconds=corrected_ns, clock_type=lookup_time.clock_type)
+
+    def _lookup_active_window_center(self, lookup_time: Time) -> Optional[np.ndarray]:
         if not self.config.active_window_enabled:
             return None
         try:
             transform = self.tf_buffer.lookup_transform(
                 self.config.target_frame,
                 self.config.body_frame,
-                tf_time(stamp, self.config.use_tf_current_time),
+                lookup_time,
                 Duration(seconds=0.5),
             )
             return np.array(
@@ -570,7 +620,7 @@ class SemanticMapNode(Node):
 
     def _update_semantic_map(
         self,
-        header: Header,
+        image_tf_time: Time,
         bboxes: List[BoundingBox],
         points_world: np.ndarray,
         image: np.ndarray,
@@ -580,7 +630,7 @@ class SemanticMapNode(Node):
             transform = self.tf_buffer.lookup_transform(
                 self.config.camera_frame,
                 self.config.target_frame,
-                tf_time(header.stamp, self.config.use_tf_current_time),
+                image_tf_time,
                 Duration(seconds=3.0),
             )
             translation = np.array(
@@ -704,7 +754,9 @@ class SemanticMapNode(Node):
         if len(records) == 0:
             return None
         if self.config.active_window_apply_to_visualization:
-            active_center = self._lookup_active_window_center(header.stamp)
+            active_center = self._lookup_active_window_center(
+                tf_time(header.stamp, self.config.use_tf_current_time)
+            )
             if active_center is not None:
                 mask = self.voxel_map.active_window_mask(records[:, :3], active_center)
                 records = records[mask]
@@ -742,8 +794,16 @@ class SemanticMapNode(Node):
                 active_points=cloud_msg.width,
             )
 
-    def _rebuild_dirty_object_clusters(self, all_pending: bool = False) -> None:
+    def _rebuild_dirty_object_clusters(
+        self, all_pending: bool = False, *, capture_map: bool = False
+    ):
+        map_snapshot = None
         with self.map_lock:
+            if capture_map:
+                header = Header(
+                    frame_id=self.config.target_frame, stamp=self.latest_output_stamp
+                )
+                map_snapshot = (header, self.voxel_map.export_records_locked())
             limit = max(1, self.config.semantic_object_max_dirty_labels_per_cycle)
             labels = list(self.voxel_map.dirty_labels)
             if not all_pending:
@@ -767,6 +827,7 @@ class SemanticMapNode(Node):
             )
             with self.map_lock:
                 self.voxel_map.set_tracked_voxels(label_idx, tracked_keys)
+        return map_snapshot
 
     def _publish_semantic_objects(
         self, header: Header, objects: List[MappedObject]
@@ -786,32 +847,127 @@ class SemanticMapNode(Node):
             return response
 
         try:
-            with self.object_clusters_lock:
-                self._rebuild_dirty_object_clusters(all_pending=True)
-                objects = self.object_tracker.snapshot()
-                header = self._current_output_header()
-
+            header, cloud, objects = self._capture_map_snapshot()
+            trace = ObjectQueryTrace(
+                verification_enabled=self.config.object_query.verify_keyviews
+            )
             selected = []
-            if objects:
-                if self.object_query is None:
-                    self.object_query = ObjectQuery(self.config.object_query)
-                selected = self.object_query.select(query, header.frame_id, objects)
+            query_error = None
+            try:
+                if objects:
+                    if self.object_query is None:
+                        self.object_query = ObjectQuery(self.config.object_query)
+                    selected = self.object_query.select(
+                        query, header.frame_id, objects, trace=trace
+                    )
+            except Exception as exc:
+                query_error = type(exc).__name__
+                self.get_logger().error(f"Object query failed ({query_error}).")
+
+            archive = {
+                **vars(trace),
+                "query": query,
+                "status": "failed" if query_error else "completed",
+                "error": query_error,
+            }
+            output = self._save_map_snapshot(header, cloud, objects, query_trace=archive)
+            report = output / "index.html"
+            if query_error:
+                response.message = f"Object query failed ({query_error}). Archive saved to {report}."
+                return response
+
             self._publish_query_results(header, selected)
+            self.pending_query_goals = deque(selected)
             response.success = True
             response.object_ids = [obj.object_id for obj in selected]
             response.message = (
-                f"Selected {len(selected)} of {len(objects)} mapped objects."
+                f"Selected {len(selected)} of {len(objects)} mapped objects. "
+                f"Archive saved to {report}."
             )
         except Exception as exc:
-            response.message = f"Object query failed ({type(exc).__name__})."
-            self.get_logger().error(f"{response.message} {exc}")
+            response.message = f"Could not complete the object query archive: {exc}"
+            self.get_logger().error(response.message)
 
         return response
+
+    def _handle_publish_next_goal(
+        self, request: Trigger.Request, response: Trigger.Response
+    ) -> Trigger.Response:
+        if not self.pending_query_goals:
+            response.message = "No pending object goals. Run an object query to select goals."
+            self.get_logger().error(response.message)
+            return response
+
+        obj = self.pending_query_goals[0]
+        header = Header(
+            frame_id=self.config.target_frame, stamp=self.get_clock().now().to_msg()
+        )
+        self.query_goal_pub.publish(PoseStamped(header=header, pose=query_goal_pose(obj)))
+        self.pending_query_goals.popleft()
+        self.highlighted_query_goal = obj
+        self._publish_query_results(header, list(self.pending_query_goals))
+
+        response.success = True
+        response.message = (
+            f"Published goal for {obj.label} (ID {obj.object_id}). "
+            f"{len(self.pending_query_goals)} goals remaining."
+        )
+        return response
+
+    def _handle_clear_query_results(
+        self, request: Trigger.Request, response: Trigger.Response
+    ) -> Trigger.Response:
+        cleared = len(self.pending_query_goals)
+        self.pending_query_goals.clear()
+        self.highlighted_query_goal = None
+        self._publish_query_results(self._current_output_header(), [])
+        response.success = True
+        response.message = f"Cleared {cleared} pending object goals."
+        return response
+
+    def _handle_save_map(
+        self, request: Trigger.Request, response: Trigger.Response
+    ) -> Trigger.Response:
+        try:
+            header, cloud, objects = self._capture_map_snapshot()
+            output = self._save_map_snapshot(header, cloud, objects)
+        except Exception as exc:
+            response.message = f"Could not save semantic map: {exc}"
+            self.get_logger().error(response.message)
+            return response
+
+        response.success = True
+        response.message = f"Saved {len(cloud[0])} points and {len(objects)} objects to {output}."
+        return response
+
+    def _capture_map_snapshot(self):
+        with self.object_clusters_lock:
+            header, cloud = self._rebuild_dirty_object_clusters(
+                all_pending=True, capture_map=True
+            )
+            objects = self.object_tracker.snapshot()
+        return header, cloud, objects
+
+    def _save_map_snapshot(self, header, cloud, objects, *, query_trace=None) -> Path:
+        captions = {}
+        if self.object_query is not None:
+            captions = {
+                object_id: record["caption"]
+                for object_id, record in self.object_query.captions_for(objects).items()
+            }
+        self.map_export_session = save_semantic_map(
+            self.config.map_save_directory, header, self.config.voxel_size,
+            self.label_names, cloud, objects,
+            session=self.map_export_session, captions=captions, query_trace=query_trace,
+        )
+        return self.map_export_session
 
     def _publish_query_results(
         self, header: Header, objects: List[MappedObject]
     ) -> None:
-        poses, markers = query_result_messages(header, objects, self.config.voxel_size)
+        poses, markers = query_result_messages(
+            header, objects, self.config.voxel_size, self.highlighted_query_goal
+        )
         self.query_poses_pub.publish(poses)
         self.query_markers_pub.publish(markers)
 

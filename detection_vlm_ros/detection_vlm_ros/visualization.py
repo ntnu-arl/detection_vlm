@@ -22,6 +22,7 @@ BOX_EDGES = (
 
 
 def draw_detections(image, detections, color_for_label):
+    """Draw detections on an RGB image and return a BGR overlay."""
     annotated = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
     for box in detections:
         color = color_for_label(box.details)[::-1]
@@ -98,7 +99,7 @@ def semantic_object_markers(header, objects, colors, config):
             header, "semantic_objects", first_id, Marker.LINE_LIST, (*rgb, 1.0)
         )
         box.points = [point(corners[i]) for edge in BOX_EDGES for i in edge]
-        box.scale.x = 0.5
+        box.scale.x = 0.5 / 18.0
 
         connector = _marker(
             header,
@@ -112,7 +113,7 @@ def semantic_object_markers(header, objects, colors, config):
             for corner in corners[4:]
             for position in (corner, node_position)
         ]
-        connector.scale.x = 0.5
+        connector.scale.x = 0.5 / 18.0
 
         node = _marker(
             header, "semantic_object_nodes", first_id + 2, Marker.SPHERE, (*rgb, 0.95)
@@ -130,7 +131,7 @@ def semantic_object_markers(header, objects, colors, config):
         )
         label.pose = _pose(node_position)
         label.pose.position.z += radius + config.semantic_object_text_offset
-        label.scale.z = 2.5
+        label.scale.z = 0.3125
         label.text = obj.label
         if config.show_confidence:
             label.text += f" {cluster.confidence:.2f}"
@@ -138,25 +139,44 @@ def semantic_object_markers(header, objects, colors, config):
     return markers
 
 
-def query_result_messages(header, objects, voxel_size):
-    poses = PoseArray(header=header)
-    markers = MarkerArray(markers=[Marker(header=header, action=Marker.DELETEALL)])
-    for rank, obj in enumerate(objects, start=1):
-        cluster = obj.cluster
-        poses.poses.append(_pose(cluster.centroid))
+def query_goal_pose(obj):
+    return _pose(obj.cluster.centroid)
 
-        box = _marker(header, "query_matches", rank, Marker.CUBE, (0.0, 0.85, 1.0, 0.4))
+
+def query_result_messages(header, objects, voxel_size, highlighted_goal=None):
+    poses = PoseArray(header=header, poses=[query_goal_pose(obj) for obj in objects])
+    markers = MarkerArray(markers=[Marker(header=header, action=Marker.DELETEALL)])
+    displayed = list(enumerate(objects, start=1))
+    if highlighted_goal is not None:
+        displayed = [
+            (rank, obj) for rank, obj in displayed
+            if obj.object_id != highlighted_goal.object_id
+        ]
+        displayed.append((None, highlighted_goal))
+
+    for marker_id, (rank, obj) in enumerate(displayed, start=1):
+        cluster = obj.cluster
+        if rank is None:
+            box_color = (0.0, 1.0, 0.15, 0.6)
+            label_color = (0.2, 1.0, 0.3, 1.0)
+            prefix = "Staged goal"
+        else:
+            box_color = (0.0, 0.85, 1.0, 0.4)
+            label_color = (0.1, 0.9, 1.0, 1.0)
+            prefix = str(rank)
+
+        box = _marker(header, "query_matches", marker_id, Marker.CUBE, box_color)
         box.pose = _pose(cluster.center)
         box.scale.x, box.scale.y, box.scale.z = (
             float(max(size, voxel_size)) for size in cluster.extent
         )
 
         label = _marker(
-            header, "query_labels", rank, Marker.TEXT_VIEW_FACING, (0.1, 0.9, 1.0, 1.0)
+            header, "query_labels", marker_id, Marker.TEXT_VIEW_FACING, label_color
         )
         label.pose = _pose(cluster.center)
         label.pose.position.z += box.scale.z / 2 + 0.3
         label.scale.z = 0.32
-        label.text = f"{rank}. {obj.label} (ID {obj.object_id})"
+        label.text = f"{prefix}. {obj.label} (ID {obj.object_id})"
         markers.markers.extend((box, label))
     return poses, markers

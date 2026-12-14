@@ -91,6 +91,36 @@ class ObjectKeyViewsTest(unittest.TestCase):
         self.assertEqual(self.tracker.snapshot()[0].views, (seed,))
         self.assertEqual(grid.keyview_seeds[0], {})
 
+    def test_visual_cloud_keeps_geometry_and_prefers_qualified_labels(self):
+        config = SimpleNamespace(
+            voxel_size=0.35,
+            semantic_publish_min_observations=3,
+            semantic_publish_min_confidence=0.0,
+            default_detection_confidence=0.9,
+        )
+        grid = SemanticVoxelMap(
+            config, Lock(), "counter", [(40, 50, 60), (200, 200, 200)], 1
+        )
+        background_key, object_key = (0, 0, 0), (1, 0, 0)
+        grid.add_geometry(np.array([[0.05, 0.05, 0.05], [0.4, 0.05, 0.05]]))
+        object_color, gray = grid.label_packed_colors
+        points, _ = grid.visual_records()
+        np.testing.assert_array_equal(points[:, 3], [gray, gray])
+
+        grid.update_labels([object_key], 0, 0.55)
+        points, _ = grid.visual_records()
+        np.testing.assert_array_equal(points[:, 3], [gray, gray])
+        self.assertFalse(grid.voxels_by_label[0])
+
+        grid.update_labels([background_key], 1, 0.9)
+        grid.update_labels([background_key], 1, 0.9)
+        grid.update_labels([object_key], 0, 0.55)
+        points, confidences = grid.visual_records()
+        np.testing.assert_array_equal(points[:, 3], [gray, object_color])
+        self.assertEqual(set(grid.voxels_by_label[0]), {object_key})
+        selected = grid.downsample_indices(points[:, :3], confidences, 0.75, 0)
+        np.testing.assert_array_equal(points[selected, 3], [object_color])
+
     def test_single_pixel_mask_still_encodes_a_crop(self):
         image = np.full((8, 8, 3), 100, dtype=np.uint8)
         mask = np.zeros(image.shape[:2], dtype=bool)

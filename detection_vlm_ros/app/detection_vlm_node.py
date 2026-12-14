@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
 
+import cv2
 import numpy as np
 import open3d as o3d
 import rclpy
@@ -330,7 +331,9 @@ class DetectionVLMNode(Node):
 
         start_time = time.time()
         bboxes: List[BoundingBox] = self.vlm_model.detect(
-            image, self.prompt, confidence_threshold=self.confidence_threshold
+            cv2.cvtColor(image, cv2.COLOR_RGB2BGR),
+            self.prompt,
+            confidence_threshold=self.confidence_threshold,
         )
         if len(bboxes) == 0:
             if self.config.verbose:
@@ -347,7 +350,9 @@ class DetectionVLMNode(Node):
             return tuple(np.random.randint(0, 255, size=3).tolist())
 
         annotated = draw_detections(image, bboxes, color_for_label)
-        self.detections_image_pub.publish(Conversions.to_sensor_image(annotated))
+        self.detections_image_pub.publish(
+            Conversions.to_sensor_image(annotated, encoding="bgr8")
+        )
 
         if len(self.accumulated_cloud.points) > 0 and calibration.fx is not None:
             self.process_3d_bboxes(header, bboxes, self.accumulated_cloud, calibration)
@@ -622,7 +627,7 @@ class DetectionVLMNode(Node):
             m.color.g = random_color[1]
             m.color.b = random_color[2]
             m.color.a = 1.0
-            m.scale.x = 0.05  # line thickness
+            m.scale.x = 0.05 / 9.0  # line thickness
 
             m.lifetime = self._marker_lifetime()
             markers.markers.append(m)

@@ -13,7 +13,7 @@ object_query:
   model: gpt-6.2-astra
   reasoning_effort: high
   service_tier: ultrafast
-  verify_keyviews: False
+  verify_keyviews: True
   caption_workers: 6
   request_timeout_s: 90.0
   max_keyviews: 3
@@ -46,8 +46,8 @@ semantic_objects_period_s: 4.0
 semantic_cluster_eps: 0.9
 semantic_cluster_min_points: 5
 semantic_object_min_voxels: 4
-semantic_object_node_height: 30.0
-semantic_object_node_radius: 0.7
+semantic_object_node_height: 5.0
+semantic_object_node_radius: 0.0778
 semantic_object_text_offset: 0.7
 show_confidence: False
 active_window_enabled: True

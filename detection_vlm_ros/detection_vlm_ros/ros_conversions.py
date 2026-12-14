@@ -47,7 +47,7 @@ class Conversions:
 
     @classmethod
     def to_image(cls, msg):
-        """Convert sensor_msgs.Image to numpy array."""
+        """Decode a ROS image, using RGB order for color images."""
         if isinstance(msg, Image):
             # Color images are expected to be in RGB format
             # Depth images are expected to be in 32FC1 format
@@ -63,13 +63,11 @@ class Conversions:
                 image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
             return image
         elif isinstance(msg, CompressedImage):
-            format = msg.format
-            format = format.strip()
-            # Convert BGR to RGB
             image = cls.bridge.compressed_imgmsg_to_cv2(
                 msg, desired_encoding="passthrough"
             )
-            if format == "bgr8" or format == "jpeg":
+            # OpenCV decodes color images in BGR order regardless of the format string.
+            if image.ndim == 3 and image.shape[2] == 3:
                 image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
             return image
         else:

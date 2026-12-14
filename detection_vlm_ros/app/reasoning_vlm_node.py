@@ -118,7 +118,10 @@ class ReasoningVLMNode(Node):
             )
 
         start_time = time.time()
-        reasoning_output: ReasoningOutput = self.vlm_model.reason(image, self.prompt)
+        output_image = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+        reasoning_output: ReasoningOutput = self.vlm_model.reason(
+            output_image, self.prompt
+        )
         vlm_runtime_ms = (time.time() - start_time) * 1000.0
         self.runtime_log.write(
             "reasoning_vlm",
@@ -132,7 +135,6 @@ class ReasoningVLMNode(Node):
         prob = np.clip(reasoning_output.probability, 0.0, 1.0)
         color = (0, int(255 * prob), int(255 * (1 - prob)))  # BGR (red→green)
 
-        output_image = cv2.cvtColor(image.copy(), cv2.COLOR_RGB2BGR)
         overlay = np.full_like(output_image, color, dtype=np.uint8)
         if self.config.overlay:
             heatmap = cv2.addWeighted(
@@ -194,7 +196,7 @@ class ReasoningVLMNode(Node):
             y += line_height
 
         # Publish resulting image
-        output_msg = Conversions.to_sensor_image(combined)
+        output_msg = Conversions.to_sensor_image(combined, encoding="bgr8")
         self.image_pub.publish(output_msg)
 
         if self.config.verbose:

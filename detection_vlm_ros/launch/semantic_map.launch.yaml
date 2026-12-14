@@ -17,7 +17,7 @@ launch:
 #     name: model_path
 #     default: $(env HOME)/workspaces/ws_vlm/yoloe-11l-seg-pf.pt
 #     description: Path to the prompt-free YOLOE segmentation weights
-
+# model: "$(var model_path)",
 - arg:
     name: use_sim_time
     default: 'false'
@@ -98,7 +98,7 @@ launch:
       value: "$(var config_path)"
     - name: config
       value: >-
-        {vlm: {model: "$(var model_path)", system_prompt_path: "$(var system_prompt_path)"},
+        {vlm: {system_prompt_path: "$(var system_prompt_path)"},  
         target_frame: "$(var target_frame)", camera_frame: "$(var camera_frame)",
         body_frame: "$(var body_frame)", classes_file: "$(var classes_file)",
         runtime_logging_enabled: true, runtime_log_file: "$(var runtime_log_file)",

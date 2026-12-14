@@ -13,7 +13,6 @@ VISUAL_DTYPE = np.dtype(
     [
         ("point", np.float32, (4,)),
         ("confidence", np.float32),
-        ("active", np.bool_),
     ]
 )
 
@@ -85,11 +84,7 @@ class SemanticVoxelMap:
             voxel.observations += 1
             self._apply_semantic_update(voxel, label_idx, detection_conf)
             active, new_label, new_confidence = voxel.visual_state
-            visual = self._visual[voxel.visual_index]
-            visual["active"] = active
-            if active:
-                visual["point"][3] = self.label_packed_colors[new_label]
-                visual["confidence"] = new_confidence
+            self._set_visual_label(self._visual[voxel.visual_index], voxel.visual_state)
 
             if (
                 was_active
@@ -249,6 +244,14 @@ class SemanticVoxelMap:
     def voxel_centers(self, voxel_key: Union[VoxelKey, np.ndarray]) -> np.ndarray:
         return (np.asarray(voxel_key, dtype=np.float64) + 0.5) * self.config.voxel_size
 
+    def _set_visual_label(self, rows, state) -> None:
+        active, label, confidence = state
+        has_label = active and label != self.no_semantics_idx
+        color_index = label if has_label else self.no_semantics_idx
+        rows["point"][..., 3] = self.label_packed_colors[color_index]
+        # Prefer a semantic point over gray geometry in the same display cell.
+        rows["confidence"] = confidence if has_label else 0.0
+
     def _append_visual_rows(self, keys, start, state) -> None:
         stop = start + len(keys)
         if stop > len(self._visual):
@@ -256,19 +259,22 @@ class SemanticVoxelMap:
             expanded[:start] = self._visual[:start]
             self._visual = expanded
         rows = self._visual[start:stop]
-        active, label, confidence = state
         rows["point"][:, :3] = self.voxel_centers(keys)
-        rows["point"][:, 3] = (
-            self.label_packed_colors[label] if label is not None else 0
-        )
-        rows["confidence"] = confidence
-        rows["active"] = active
+        self._set_visual_label(rows, state)
 
     def visual_records(self) -> Tuple[np.ndarray, np.ndarray]:
         with self.map_lock:
-            rows = self._visual[: len(self.semantic_voxels)]
-            visible = rows[rows["active"]]
+            visible = self._visual[: len(self.semantic_voxels)].copy()
         return visible["point"], visible["confidence"]
+
+    def export_records_locked(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Copy the full cloud and label IDs while the caller holds map_lock."""
+        records = self._visual[: len(self.semantic_voxels)].copy()
+        label_ids = np.full(len(records), self.no_semantics_idx, dtype=np.int32)
+        for label, voxels in self.voxels_by_label.items():
+            for key in voxels:
+                label_ids[self.semantic_voxels[key].visual_index] = label
+        return records["point"], records["confidence"], label_ids
 
     def downsample_indices(
         self,
